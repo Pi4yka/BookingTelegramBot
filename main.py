@@ -4,10 +4,12 @@ import datetime
 from datetime import date, timedelta
 from typing import List, Optional, Tuple
 import telegram
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+)
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, ContextTypes,
-    ConversationHandler, MessageHandler, filters,
+    ConversationHandler, MessageHandler, PollAnswerHandler, filters,
 )
 from telegram.request import HTTPXRequest
 from db import (
@@ -542,10 +544,24 @@ async def build_poll_options() -> List[str]:
 
 
 async def send_weekly_poll(context: ContextTypes.DEFAULT_TYPE):
+    global _last_poll_message
     question = "Когда вам удобно встретиться на следующей неделе?"
     options = await build_poll_options()
 
-    await context.bot.send_poll(
+    # Закрываем предыдущий недельный опрос (если он ещё жив),
+    # чтобы в топике оставался только актуальный.
+    prev: Optional[Message] = context.chat_data.get("weekly_poll_message")
+    if prev is not None and prev.poll is not None:
+        try:
+            await context.bot.stop_poll(
+                chat_id=ALLOWED_CHAT_ID,
+                message_id=prev.message_id,
+                poll_id=prev.poll.id,
+            )
+        except Exception:
+            pass  # сообщение могло быть удалено вручную
+
+    sent = await context.bot.send_poll(
         chat_id=ALLOWED_CHAT_ID,
         message_thread_id=MEETING_THREAD_ID,
         question=question,
@@ -554,6 +570,126 @@ async def send_weekly_poll(context: ContextTypes.DEFAULT_TYPE):
         is_closed=False,
         allows_multiple_answers=True,
     )
+    context.chat_data["weekly_poll_message"] = sent
+    # Новый опрос актуален — сбрасываем кэш старого.
+    _last_poll_message = sent
+
+
+def _next_week_dates() -> List[date]:
+    """Даты СЛЕДУЮЩЕЙ недели (ПН-ВС) — той же, что и у опроса."""
+    today = datetime.datetime.now(MOSCOW_TZ).date()
+    days_to_monday = (7 - today.weekday()) % 7
+    if days_to_monday == 0:  # если сегодня понедельник, берём следующий
+        days_to_monday = 7
+    next_monday = today + timedelta(days=days_to_monday)
+    return [next_monday + timedelta(days=i) for i in range(7)]
+
+
+# Кэш сообщения с последним недельным опросом (обновляется обработчиками
+# poll_answer / send_weekly_poll, заполняется из истории при необходимости).
+_last_poll_message: Optional[Message] = None
+
+
+async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Держим кэш актуального состояния недельного опроса (голоса видны сразу)."""
+    global _last_poll_message
+    msg = update.poll_answer_message
+    if msg is not None and msg.poll is not None:
+        _last_poll_message = msg
+
+
+async def get_weekly_poll_votes(bot) -> Optional[Tuple[Message, List[List[str]]]]:
+    """Собирает проголосовавших по дням недели из последнего недельного опроса.
+
+    Возвращает (сообщение с опросом, voters_by_day), где voters_by_day[i] —
+    список упоминаний (@username) тех, кто отметил i-й день; либо None,
+    если опрос не найден или голоса недоступны.
+    """
+    global _last_poll_message
+
+    poll_msg = _last_poll_message
+    if poll_msg is None or poll_msg.poll is None:
+        try:
+            history = await bot.get_chat_history(
+                chat_id=ALLOWED_CHAT_ID, limit=50, message_thread_id=MEETING_THREAD_ID
+            )
+        except Exception as exc:
+            logging.getLogger("bot").warning("Не удалось прочитать историю топика: %s", exc)
+            return None
+        for m in history:
+            if m.poll is not None:
+                poll_msg = m
+                break
+
+    if poll_msg is None or poll_msg.poll is None:
+        return None
+
+    _last_poll_message = poll_msg
+    poll = poll_msg.poll
+
+    # Точные списки голосующих отдаёт getPollAnswers
+    # (работает только для опросов, отправленных этим ботом).
+    try:
+        answers = await bot.get_poll_answers(
+            chat_id=ALLOWED_CHAT_ID,
+            message_id=poll_msg.message_id,
+            poll_id=poll.id,
+        )
+    except telegram.error.TelegramError as exc:
+        logging.getLogger("bot").warning("Не удалось получить голоса опроса: %s", exc)
+        return None
+
+    day_indices = range(len(POLL_WEEKDAYS) - 1)  # Пн..Вс, без «Подглядеть 👀»
+    voters_by_day: List[List[str]] = [[] for _ in day_indices]
+    for answer in answers:
+        user = answer.user
+        display = f"@{user.username}" if user.username else user.mention_html()
+        for idx in answer.option_ids:
+            if idx in day_indices:
+                voters_by_day[idx].append(display)
+
+    return poll_msg, voters_by_day
+
+
+async def weekly_pool_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/weekly_pool — вывести результаты недельного опроса:
+    каждый день отдельным сообщением с упоминанием проголосовавших людей.
+    Сам опрос при этом не выводится."""
+    if not in_allowed_topic(update):
+        return
+
+    result = await get_weekly_poll_votes(context.bot)
+    if result is None:
+        await update.message.reply_text(
+            "🔍 Не удалось получить результаты недельного опроса.\n"
+            "Убедитесь, что опрос был отправлен этим ботом "
+            "(по понедельникам в 18:00 МСК или командой /test_weekly_meet)."
+        )
+        return
+
+    poll_msg, voters_by_day = result
+    dates = _next_week_dates()
+
+    for idx, d in enumerate(dates):
+        voters = voters_by_day[idx]
+        voters_text = " ".join(voters) if voters else "— пока никто не голосовал"
+        text = (
+            f"📅 <b>{weekday_full_ru(d)}, {d.strftime('%d.%m.%Y')}</b>\n"
+            f"🗳 Проголосовали ({len(voters)}): {voters_text}"
+        )
+        await context.bot.send_message(
+            chat_id=ALLOWED_CHAT_ID,
+            text=text,
+            parse_mode="HTML",
+            message_thread_id=MEETING_THREAD_ID,
+        )
+
+    await context.bot.send_message(
+        chat_id=ALLOWED_CHAT_ID,
+        text=f"✅ Итоги по опросу: «{poll_msg.poll.question}»",
+        message_thread_id=MEETING_THREAD_ID,
+    )
+
 
 async def test_weekly_meet_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != SUPER_ADMIN_ID:
@@ -599,6 +735,8 @@ def main():
     app.add_handler(CommandHandler("unsponsor", unsponsor_command))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("test_weekly_meet", test_weekly_meet_command))
+    app.add_handler(CommandHandler("weekly_pool", weekly_pool_command))
+    app.add_handler(PollAnswerHandler(handle_poll_answer))
     app.add_handler(CallbackQueryHandler(handle_date_callback, pattern=r"^book_"))
     app.add_handler(booking_conversation)
     app.add_handler(CallbackQueryHandler(cancel_booking_handler, pattern=r"^cancel_\d{4}-\d{2}-\d{2}$"))

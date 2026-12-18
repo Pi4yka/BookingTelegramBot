@@ -590,12 +590,43 @@ def _next_week_dates() -> List[date]:
 _last_poll_message: Optional[Message] = None
 
 
-async def handle_poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Держим кэш актуального состояния недельного опроса (голоса видны сразу)."""
+async def handle_poll_answer(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    """Держим кэш актуального состояния недельного опроса (голоса видны сразу).
+
+    Примечание: у объекта Update нет атрибута poll_answer_message —
+    сам факт голосования приходит в update.poll_answer (PollAnswer), и по
+    нему голосующее сообщение напрямую не доступно. Поэтому при первом же
+    голосовании подтягиваем сообщение с опросом из истории топика встреч;
+    дальше идентификатор опроса сверяется по кэшу без лишних запросов.
+    """
     global _last_poll_message
-    msg = update.poll_answer_message
-    if msg is not None and msg.poll is not None:
-        _last_poll_message = msg
+    pa = update.poll_answer
+    if pa is None:
+        return
+    chat = getattr(update, "effective_chat", None)
+    chat_id = getattr(chat, "id", ALLOWED_CHAT_ID)
+    # Если нужный опрос уже в кэше — ничего дополнительно делать не нужно
+    # (send_weekly_poll / weekly_pool_command держат его актуальным).
+    if _last_poll_message is not None and _last_poll_message.poll is not None:
+        if _last_poll_message.poll.id == pa.poll_id:
+            return
+    # Иначе пробуем найти сообщение с этим опросом в истории топика.
+    try:
+        history = await context.bot.get_chat_history(
+            chat_id=chat_id, limit=50, message_thread_id=MEETING_THREAD_ID
+        )
+    except Exception as exc:
+        logging.getLogger("bot").warning(
+            "Не удалось обновить кэш опроса после голоса: %s", exc
+        )
+        return
+    for m in history:
+        if m.poll is not None and m.poll.id == pa.poll_id:
+            _last_poll_message = m
+            break
 
 
 async def get_weekly_poll_votes(bot) -> Optional[Tuple[Message, List[List[str]]]]:
